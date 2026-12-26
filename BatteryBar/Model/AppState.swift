@@ -1,9 +1,9 @@
 import Foundation
 import Combine
 
+@MainActor
 class AppState: ObservableObject {
-    @Published var latestReading: BatteryReading?
-    @Published var history: [BatteryReading] = []
+    private(set) var latestReading: BatteryReading?
     let historyStore: HistoryStore
 
     /// 3-point rolling average for menu bar display
@@ -13,11 +13,12 @@ class AppState: ObservableObject {
     private let batteryService: BatteryService
     private var cancellables = Set<AnyCancellable>()
 
-    init(batteryService: BatteryService = BatteryService(), historyStore: HistoryStore = HistoryStore()) {
-        self.batteryService = batteryService
-        self.historyStore = historyStore
-        batteryService.$latestReading
-            .receive(on: DispatchQueue.main)
+    init(batteryService: BatteryService? = nil, historyStore: HistoryStore? = nil) {
+        let service = batteryService ?? BatteryService()
+        let store = historyStore ?? HistoryStore()
+        self.batteryService = service
+        self.historyStore = store
+        service.$latestReading
             .sink { [weak self] reading in
                 guard let self = self else { return }
                 self.latestReading = reading
@@ -30,10 +31,6 @@ class AppState: ObservableObject {
                 self.updateSmoothed(reading)
             }
             .store(in: &cancellables)
-
-        historyStore.$readings
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$history)
     }
 
     func start() {
@@ -46,6 +43,8 @@ class AppState: ObservableObject {
             if previous.externalConnected != reading.externalConnected
                 || previous.isCharging != reading.isCharging
                 || (previous.systemPowerIn == nil) != (reading.systemPowerIn == nil)
+                || (previous.amperage == nil) != (reading.amperage == nil)
+                || (previous.voltage == nil) != (reading.voltage == nil)
                 || gap < 0 || gap > 15 {
                 recentReadings.removeAll()
             }
@@ -60,7 +59,7 @@ class AppState: ObservableObject {
             currentCapacity: reading.currentCapacity,
             maxCapacity: reading.maxCapacity,
             voltage: reading.voltage,
-            amperage: Self.average(recentReadings.map(\.amperage))!,
+            amperage: Self.average(recentReadings.compactMap(\.amperage)),
             instantAmperage: reading.instantAmperage,
             isCharging: reading.isCharging,
             externalConnected: reading.externalConnected,
@@ -99,6 +98,7 @@ class AppState: ObservableObject {
 
     func prepareForTermination() {
         batteryService.stopPolling()
+        historyStore.stop()
         historyStore.saveToDisk()
     }
 }

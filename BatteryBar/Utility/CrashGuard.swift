@@ -1,12 +1,15 @@
 import Foundation
 import Darwin
 
-/// Spawns a lightweight watcher process that relaunches the app after a crash.
+/// Spawns an event-driven watcher process that relaunches the app after a crash.
 ///
-/// On launch, the watcher polls `kill -0 <pid>` every 2 seconds. When the main
-/// process exits, it invokes the app binary in a helper mode that checks for a
-/// per-launch clean-exit marker, consults a small restart state file, and only
-/// relaunches if the crash budget has not been exhausted.
+/// The watcher blocks in `/bin/sh`'s builtin `read` on a pipe whose write end is
+/// held open exclusively by the app process (`FD_CLOEXEC`). While running, it
+/// performs zero polling and zero CPU wakeups. On intentional quit, the app
+/// writes a clean-exit token to the pipe (non-blocking) so the shell exits
+/// directly without spawning the recovery helper. When the main process crashes,
+/// the kernel closes the pipe immediately (EOF without the clean-exit token) and
+/// the watcher invokes the app binary in helper mode.
 enum CrashGuard {
     struct RestartPolicyState: Equatable {
         var attempts: [TimeInterval] = []
@@ -21,8 +24,10 @@ enum CrashGuard {
     static let maxRestartAttempts = 3
     static let restartWindow: TimeInterval = 60
     private static let helperArgument = "--crashguard-recover"
+    private static let cleanExitToken = "clean-exit"
     private static let sessionID = UUID()
-    private static var watcher: Process?
+    @MainActor private static var watcher: Process?
+    @MainActor private static var watcherPipe: FileHandle?
 
     private static let supportDir: URL = {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -42,43 +47,118 @@ enum CrashGuard {
         Foundation.exit(0)
     }
 
-    /// Call once at app launch to start the background watcher.
+    /// Call once at app launch to start an event-driven background watcher.
+    @MainActor
     static func install() {
         guard watcher == nil else { return }
         try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true, attributes: nil)
 
         guard let executablePath = Bundle.main.executablePath else { return }
 
-        let helperExecutable = shellQuote(executablePath)
-        let pid = ProcessInfo.processInfo.processIdentifier
+        guard let started = startPipeWatcher(
+            executablePath: executablePath,
+            arguments: [helperArgument, sessionID.uuidString]
+        ) else { return }
+        watcher = started.process
+        watcherPipe = started.writeHandle
+    }
 
+    static func startPipeWatcher(
+        executablePath: String,
+        arguments: [String]
+    ) -> (process: Process, writeHandle: FileHandle)? {
+        let pipe = Pipe()
+        let writeHandle = pipe.fileHandleForWriting
+        let readHandle = pipe.fileHandleForReading
+
+        // Require FD_CLOEXEC so unrelated child processes (e.g. ps) cannot inherit
+        // the write end and keep the pipe open after a crash, O_NONBLOCK so
+        // clean-exit signaling never stalls app termination, and F_SETNOSIGPIPE so
+        // writing after an unexpected watcher exit returns EPIPE instead of SIGPIPE.
+        let writeFD = writeHandle.fileDescriptor
+        let fdFlags = fcntl(writeFD, F_GETFD)
+        let statusFlags = fcntl(writeFD, F_GETFL)
+        guard fdFlags >= 0,
+              fcntl(writeFD, F_SETFD, fdFlags | FD_CLOEXEC) == 0,
+              statusFlags >= 0,
+              fcntl(writeFD, F_SETFL, statusFlags | O_NONBLOCK) == 0,
+              fcntl(writeFD, F_SETNOSIGPIPE, 1) == 0 else {
+            try? readHandle.close()
+            try? writeHandle.close()
+            return nil
+        }
+
+        let command = ([executablePath] + arguments).map(shellQuote).joined(separator: " ")
         let script = """
-        while kill -0 \(pid) 2>/dev/null; do
-            sleep 2
-        done
-        exec \(helperExecutable) \(helperArgument) \(sessionID.uuidString)
+        if IFS= read -r line && [ "$line" = \(shellQuote(cleanExitToken)) ]; then
+            exit 0
+        fi
+        exec \(command)
         """
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", script]
+        process.standardInput = pipe
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+
         do {
             try process.run()
-            watcher = process
+            // Close the parent's copy of the read end; the child owns its descriptor.
+            try? readHandle.close()
+            return (process, writeHandle)
         } catch {
-            // Battery monitoring remains available if the watcher cannot start.
+            try? readHandle.close()
+            try? writeHandle.close()
+            return nil
         }
     }
 
+    /// Non-blocking clean shutdown signal for a pipe watcher.
+    /// Returns true if the entire clean-exit token was written immediately.
+    /// Leaves the handle open on failure so the caller can write a fallback marker
+    /// before triggering pipe EOF.
+    @discardableResult
+    static func signalCleanExit(writeHandle: FileHandle) -> Bool {
+        let payload = Array((cleanExitToken + "\n").utf8)
+        let fd = writeHandle.fileDescriptor
+        let written = payload.withUnsafeBytes { bytes -> Int in
+            guard let baseAddress = bytes.baseAddress else { return -1 }
+            return Darwin.write(fd, baseAddress, bytes.count)
+        }
+        guard written == payload.count else { return false }
+        try? writeHandle.close()
+        return true
+    }
+
     /// Call before any intentional termination so the watcher doesn't relaunch.
+    /// Never blocks the main actor waiting on the watcher process.
+    @MainActor
     static func markCleanExit() {
-        try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true, attributes: nil)
-        let marker = cleanExitURL(in: supportDir, sessionID: sessionID)
-        do {
-            try Data().write(to: marker, options: .atomic)
-        } catch {
-            // If storage is unavailable, stop our own watcher before exiting.
-            if watcher?.isRunning == true { watcher?.terminate() }
+        let activeWatcher = watcher
+        let activePipe = watcherPipe
+        watcher = nil
+        watcherPipe = nil
+
+        if let activePipe {
+            let signaled = signalCleanExit(writeHandle: activePipe)
+            if !signaled {
+                // Keep the pipe open until the fallback marker is written and the
+                // watcher is signalled, preventing an EOF-before-marker race.
+                try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true, attributes: nil)
+                let marker = cleanExitURL(in: supportDir, sessionID: sessionID)
+                try? Data().write(to: marker, options: .atomic)
+                if activeWatcher?.isRunning == true {
+                    activeWatcher?.terminate()
+                }
+                try? activePipe.close()
+            }
+        } else if activeWatcher?.isRunning == true {
+            try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true, attributes: nil)
+            let marker = cleanExitURL(in: supportDir, sessionID: sessionID)
+            try? Data().write(to: marker, options: .atomic)
+            activeWatcher?.terminate()
         }
         resetRestartState()
     }

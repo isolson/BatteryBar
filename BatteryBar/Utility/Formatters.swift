@@ -30,12 +30,14 @@ enum BatteryFormatters {
         return formatWattsNumber(watts) + "W"
     }
 
-    static func formatVoltage(_ volts: Double) -> String {
-        String(format: "%.2fV", volts)
+    static func formatVoltage(_ volts: Double?) -> String {
+        guard let volts, volts.isFinite else { return "Unavailable" }
+        return String(format: "%.2fV", volts)
     }
 
-    static func formatAmperage(_ amps: Double) -> String {
-        String(format: "%.2fA", amps)
+    static func formatAmperage(_ amps: Double?) -> String {
+        guard let amps, amps.isFinite else { return "Unavailable" }
+        return String(format: "%.2fA", amps)
     }
 
     static func formatHealth(_ health: Double?) -> String {

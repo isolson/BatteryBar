@@ -3,7 +3,7 @@ import SwiftUI
 
 // MARK: - Charging Bottleneck
 
-enum ChargingBottleneck {
+enum ChargingBottleneck: Sendable {
     case limitedByCharger(adapterW: Int)
     case limitedByChargerOrCable(adapterW: Int, deliveringW: Int)
     case limitedByLaptop
@@ -15,16 +15,16 @@ enum ChargingBottleneck {
     case none
 }
 
-struct BatteryReading: Codable, Identifiable {
+struct BatteryReading: Codable, Identifiable, Sendable {
     let id: UUID
     let timestamp: Date
 
     // Raw IOKit values
     let currentCapacity: Int
     let maxCapacity: Int
-    let voltage: Int            // mV
-    let amperage: Int           // mA (signed, negative = discharging)
-    let instantAmperage: Int    // mA
+    let voltage: Int?            // mV
+    let amperage: Int?           // mA (signed, negative = discharging)
+    let instantAmperage: Int?    // mA
     let isCharging: Bool
     let externalConnected: Bool
     let cycleCount: Int
@@ -54,8 +54,8 @@ struct BatteryReading: Codable, Identifiable {
 
     // MARK: - Memberwise Init
 
-    init(id: UUID, timestamp: Date, currentCapacity: Int, maxCapacity: Int, voltage: Int,
-         amperage: Int, instantAmperage: Int, isCharging: Bool, externalConnected: Bool,
+    init(id: UUID, timestamp: Date, currentCapacity: Int, maxCapacity: Int, voltage: Int?,
+         amperage: Int?, instantAmperage: Int?, isCharging: Bool, externalConnected: Bool,
          cycleCount: Int, temperature: Int?, avgTimeToFull: Int, avgTimeToEmpty: Int,
          designCapacity: Int?, nominalChargeCapacity: Int?, systemPowerIn: Int?,
          systemEnergyConsumed: Int, batteryPower: Int64, adapterWatts: Int?,
@@ -83,9 +83,9 @@ struct BatteryReading: Codable, Identifiable {
         timestamp = try c.decode(Date.self, forKey: .timestamp)
         currentCapacity = try c.decode(Int.self, forKey: .currentCapacity)
         maxCapacity = try c.decode(Int.self, forKey: .maxCapacity)
-        voltage = try c.decode(Int.self, forKey: .voltage)
-        amperage = try c.decode(Int.self, forKey: .amperage)
-        instantAmperage = try c.decode(Int.self, forKey: .instantAmperage)
+        voltage = try c.decodeIfPresent(Int.self, forKey: .voltage)
+        amperage = try c.decodeIfPresent(Int.self, forKey: .amperage)
+        instantAmperage = try c.decodeIfPresent(Int.self, forKey: .instantAmperage)
         isCharging = try c.decode(Bool.self, forKey: .isCharging)
         externalConnected = try c.decode(Bool.self, forKey: .externalConnected)
         cycleCount = try c.decode(Int.self, forKey: .cycleCount)
@@ -111,21 +111,23 @@ struct BatteryReading: Codable, Identifiable {
 
     var socPercent: Int { currentCapacity }
 
-    var chargeWatts: Double {
+    var chargeWatts: Double? {
         guard externalConnected, isCharging else { return 0 }
         // Prefer PowerTelemetryData, fall back to V*A
         if let systemPowerIn, systemPowerIn > 0 {
             return Double(systemPowerIn) / 1000.0
         }
-        return abs(batteryChargeWatts)
+        return batteryChargeWatts.map(abs)
     }
 
-    var batteryChargeWatts: Double {
+    var batteryChargeWatts: Double? {
+        guard let voltage, voltage > 0, let amperage else { return nil }
         // Power flowing into/out of battery: Voltage * Amperage
         return Double(voltage) * Double(amperage) / 1_000_000.0
     }
 
     var consumptionWatts: Double? {
+        guard let batteryChargeWatts else { return nil }
         if externalConnected {
             // On AC: system consumption = adapter power - battery charge power
             guard let adapterW = deliveringWatts else { return nil }
@@ -142,12 +144,12 @@ struct BatteryReading: Codable, Identifiable {
         return Double(temperature) / 100.0
     }
 
-    var voltageVolts: Double {
-        Double(voltage) / 1000.0
+    var voltageVolts: Double? {
+        voltage.map { Double($0) / 1000.0 }
     }
 
-    var amperageAmps: Double {
-        Double(amperage) / 1000.0
+    var amperageAmps: Double? {
+        amperage.map { Double($0) / 1000.0 }
     }
 
     var timeRemainingMinutes: Int? {
@@ -173,13 +175,8 @@ struct BatteryReading: Codable, Identifiable {
         // The percentage can reach 100 before macOS clears its charging flag.
         if socPercent >= 100 { return isCharging ? .finishingCharge : .none }
 
-        // Connected but not charging at all
-        if !isCharging && chargingCurrent == 0 {
-            if let adapterW = adapterWatts, adapterW > 0, adapterW <= 30 {
-                return .limitedByCharger(adapterW: adapterW)
-            }
-            return .notCharging
-        }
+        // ChargerData can retain a current setting while charging is paused.
+        guard isCharging else { return .notCharging }
 
         // Thermal throttling
         if slowChargingReason != 0 { return .limitedByLaptop }

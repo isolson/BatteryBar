@@ -97,31 +97,86 @@ final class EnergyProcessQuery: @unchecked Sendable {
 final class EnergyHogMonitor: ObservableObject {
     @Published private(set) var hogs: [EnergyHog] = []
     private let query: @Sendable () async -> [EnergyProcessSample]?
+    private let clock: () -> ContinuousClock.Instant
+    private let refreshInterval: Duration
     private var isRefreshing = false
-    private var lastRefresh = Date.distantPast
+    private var lastRefreshInstant: ContinuousClock.Instant?
+    private var isPanelVisible = false
+    private var isDetailsExpanded = true
+    private var isPollingActive = false
+    private var pollTask: Task<Void, Never>?
 
-    init(query: @escaping @Sendable () async -> [EnergyProcessSample]? = { await EnergyHogMonitor.readProcesses() }) {
+    init(
+        query: @escaping @Sendable () async -> [EnergyProcessSample]? = { await EnergyHogMonitor.readProcesses() },
+        clock: @escaping () -> ContinuousClock.Instant = { .now },
+        refreshInterval: Duration = .seconds(10)
+    ) {
         self.query = query
+        self.clock = clock
+        self.refreshInterval = refreshInterval
     }
 
-    /// SwiftUI cancels this task when the panel or expanded details disappear.
-    func poll() async {
-        while !Task.isCancelled {
-            await refresh()
-            do { try await Task.sleep(nanoseconds: 10_000_000_000) }
-            catch { return }
+    var isPolling: Bool { isPollingActive }
+
+    func setPanelVisible(_ visible: Bool) {
+        guard isPanelVisible != visible else { return }
+        isPanelVisible = visible
+        updatePollingState()
+    }
+
+    func setDetailsExpanded(_ expanded: Bool) {
+        guard isDetailsExpanded != expanded else { return }
+        isDetailsExpanded = expanded
+        updatePollingState()
+    }
+
+    func stopPolling() {
+        isPollingActive = false
+        pollTask?.cancel()
+    }
+
+    private func updatePollingState() {
+        if isPanelVisible && isDetailsExpanded {
+            guard !isPollingActive else { return }
+            isPollingActive = true
+            let previousTask = pollTask
+            // Await any cancelling prior task so rapid close/reopen never spins
+            // waiting for `isRefreshing` to clear, and capture `self` weakly per turn.
+            pollTask = Task { [weak self] in
+                await previousTask?.value
+                while !Task.isCancelled {
+                    guard let self else { return }
+                    await self.refresh()
+                    guard !Task.isCancelled else { return }
+                    let delay = self.nextPollDelay()
+                    do { try await Task.sleep(for: delay, clock: .continuous) }
+                    catch { return }
+                }
+            }
+        } else {
+            stopPolling()
         }
     }
 
+    private func nextPollDelay() -> Duration {
+        guard let lastRefreshInstant else { return refreshInterval }
+        let elapsed = lastRefreshInstant.duration(to: clock())
+        if elapsed < .zero { return refreshInterval }
+        if elapsed >= refreshInterval { return .milliseconds(100) }
+        return max(refreshInterval - elapsed, .milliseconds(100))
+    }
+
     func refresh() async {
-        guard !Task.isCancelled, !isRefreshing,
-              Date().timeIntervalSince(lastRefresh) >= 10 else { return }
+        guard !Task.isCancelled, !isRefreshing else { return }
+        if let lastRefreshInstant, lastRefreshInstant.duration(to: clock()) < refreshInterval {
+            return
+        }
         isRefreshing = true
         defer { isRefreshing = false }
         let processes = await query()
         guard !Task.isCancelled else { return }
         hogs = processes.map(Self.identifyApps) ?? []
-        lastRefresh = Date()
+        lastRefreshInstant = clock()
     }
 
     nonisolated static func readProcesses() async -> [EnergyProcessSample]? {
@@ -141,13 +196,39 @@ final class EnergyHogMonitor: ObservableObject {
     }
 
     private static func identifyApps(_ processes: [EnergyProcessSample]) -> [EnergyHog] {
-        // Build map of running apps by PID for name/icon lookup
-        let runningApps = NSWorkspace.shared.runningApplications
-        var appByPID: [pid_t: NSRunningApplication] = [:]
-        for app in runningApps {
-            appByPID[app.processIdentifier] = app
+        var byPID: [pid_t: NSRunningApplication] = [:]
+        var byPath: [String: NSRunningApplication] = [:]
+        var byName: [String: NSRunningApplication] = [:]
+        for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier != nil {
+            byPID[app.processIdentifier] = app
+            if let path = app.bundleURL?.path { byPath[path] = app }
+            if let name = app.localizedName { byName[name] = app }
         }
 
+        var apps: [String: NSRunningApplication] = [:]
+        let ranked = rankedBundleIDs(processes) { sample in
+            // A nested helper can have its own PID and bundle identifier.
+            var owner: NSRunningApplication?
+            if let end = sample.comm.range(of: ".app/")?.upperBound {
+                owner = byPath[String(sample.comm[..<end].dropLast())]
+            }
+            let name = (sample.comm as NSString).lastPathComponent
+                .replacingOccurrences(of: " Helper", with: "")
+                .replacingOccurrences(of: " (Renderer)", with: "")
+                .replacingOccurrences(of: " (GPU)", with: "")
+            guard let app = owner ?? byPID[sample.pid] ?? byName[name],
+                  let id = app.bundleIdentifier else { return nil }
+            apps[id] = app
+            return id
+        }
+        return ranked.compactMap { id in
+            guard let app = apps[id] else { return nil }
+            return EnergyHog(id: app.processIdentifier, name: app.localizedName ?? id, icon: app.icon)
+        }
+    }
+
+    static func rankedBundleIDs(_ processes: [EnergyProcessSample],
+                                resolve: (EnergyProcessSample) -> String?) -> [String] {
         // System processes to exclude
         let excludedNames: Set<String> = [
             "WindowServer", "kernel_task", "loginwindow", "launchd",
@@ -155,49 +236,16 @@ final class EnergyHogMonitor: ObservableObject {
             "hidd", "coreaudiod", "bluetoothd", "diskarbitrationd"
         ]
 
-        // Group by app: find the NSRunningApplication for each PID, group by bundle
-        var appGroups: [String: (name: String, icon: NSImage?, totalCPU: Double, pid: pid_t)] = [:]
-
-        for proc in processes where proc.cpu >= 5 {
-            guard !excludedNames.contains((proc.comm as NSString).lastPathComponent) else { continue }
-            if let app = appByPID[proc.pid], let bundleID = app.bundleIdentifier {
-                let name = app.localizedName ?? (proc.comm as NSString).lastPathComponent
-                if var existing = appGroups[bundleID] {
-                    existing.totalCPU += proc.cpu
-                    appGroups[bundleID] = existing
-                } else {
-                    appGroups[bundleID] = (name: name, icon: app.icon, totalCPU: proc.cpu, pid: proc.pid)
-                }
-            } else {
-                // Try to find parent app by checking if any running app's PID group includes this
-                // Fall back to looking up by executable path
-                let procName = (proc.comm as NSString).lastPathComponent
-                    .replacingOccurrences(of: " Helper", with: "")
-                    .replacingOccurrences(of: " (Renderer)", with: "")
-                    .replacingOccurrences(of: " (GPU)", with: "")
-
-                // Try matching by name
-                if let app = runningApps.first(where: {
-                    $0.localizedName == procName || $0.bundleIdentifier?.contains(procName.lowercased()) == true
-                }), let bundleID = app.bundleIdentifier {
-                    let name = app.localizedName ?? procName
-                    if var existing = appGroups[bundleID] {
-                        existing.totalCPU += proc.cpu
-                        appGroups[bundleID] = existing
-                    } else {
-                        appGroups[bundleID] = (name: name, icon: app.icon, totalCPU: proc.cpu, pid: proc.pid)
-                    }
-                }
-                // Skip processes we can't match to a user-facing app
-            }
+        let selfBundleID = Bundle.main.bundleIdentifier
+        var totals: [String: Double] = [:]
+        for sample in processes where sample.cpu > 0 {
+            guard !excludedNames.contains((sample.comm as NSString).lastPathComponent),
+                  let id = resolve(sample), id != selfBundleID else { continue }
+            totals[id, default: 0] += sample.cpu
         }
-
-        // Sort by total CPU, take top N
-        let sorted = appGroups.values
-            .sorted { $0.totalCPU > $1.totalCPU }
+        return totals.filter { $0.value >= 5 }
+            .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
             .prefix(3)
-
-        let result = sorted.map { EnergyHog(id: $0.pid, name: $0.name, icon: $0.icon) }
-        return result
+            .map(\.key)
     }
 }

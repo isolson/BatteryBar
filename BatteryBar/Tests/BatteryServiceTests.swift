@@ -14,12 +14,14 @@ enum BatteryServiceTests {
         testPackTemperature()
         testUnavailableMeasurements()
         testSignedCurrentAndUnavailablePower()
+        try testMissingElectricalMeasurements()
         testFullChargeStatus()
         try testHistoryCompatibility()
         try await testReadFailureAndRecovery()
         try await testExtremeSmoothing()
         try await testSmoothingTransitions()
         try await testSleepWakeAndStop()
+        testMenuBarDisplayCachingAndAccessibility()
         print("Battery data, history, and polling tests passed.")
     }
 
@@ -105,8 +107,44 @@ enum BatteryServiceTests {
         assert(zero.temperatureCelsius == nil && zero.batteryHealth == nil)
     }
 
+    private static func testMissingElectricalMeasurements() throws {
+        for key in ["Voltage", "Amperage"] {
+            var props = properties
+            props.removeValue(forKey: key)
+            let ac = BatteryService.reading(from: props)!
+            assert(ac.deliveringWatts == 30 && ac.consumptionWatts == nil)
+            assert(BatteryFormatters.formatWattsNumber(ac.consumptionWatts) == "--")
+            if key == "Voltage" {
+                assert(BatteryFormatters.formatVoltage(ac.voltageVolts) == "Unavailable")
+            } else {
+                assert(BatteryFormatters.formatAmperage(ac.amperageAmps) == "Unavailable")
+            }
+            props.removeValue(forKey: "PowerTelemetryData")
+            assert(BatteryService.reading(from: props)!.chargeWatts == nil)
+            props["ExternalConnected"] = false
+            props["IsCharging"] = false
+            let battery = BatteryService.reading(from: props)!
+            assert(battery.consumptionWatts == nil)
+            let restored = try JSONDecoder().decode(BatteryReading.self, from: JSONEncoder().encode(battery))
+            assert(restored.consumptionWatts == nil)
+        }
+        var props = properties
+        props["Voltage"] = 0
+        assert(BatteryService.reading(from: props)!.consumptionWatts == nil)
+    }
+
     private static func testFullChargeStatus() {
         var props = properties
+        props["IsCharging"] = false
+        props["ChargerData"] = ["ChargingCurrent": 1000]
+        for watts in [20, 60] {
+            props["AppleRawAdapterDetails"] = [["Watts": watts]]
+            guard case .notCharging = BatteryService.reading(from: props)!.chargingBottleneck else {
+                assertionFailure("Charger settings must not override the reported charging state")
+                return
+            }
+        }
+        props = properties
         props["CurrentCapacity"] = 99
         props["AvgTimeToFull"] = 12
         let nearFull = BatteryService.reading(from: props)!
@@ -221,6 +259,16 @@ enum BatteryServiceTests {
         await drainPublications()
         assert(state.smoothedReading?.systemPowerIn == 60000)
         assert(state.smoothedReading?.amperage == 2000)
+
+        next.removeValue(forKey: "Amperage")
+        service.readBattery()
+        await drainPublications()
+        assert(state.smoothedReading?.amperage == nil)
+        assert(state.smoothedReading?.consumptionWatts == nil)
+        next["Amperage"] = 1000
+        service.readBattery()
+        await drainPublications()
+        assert(state.smoothedReading?.consumptionWatts == 48)
 
         next["IsCharging"] = false
         next["Amperage"] = 0
@@ -343,6 +391,31 @@ enum BatteryServiceTests {
         center.post(name: NSWorkspace.didWakeNotification, object: nil)
         try await Task.sleep(nanoseconds: 150_000_000)
         assert(polls == beforeStop, "Stopping must remove timers and wake observers")
+    }
+
+    private static func testMenuBarDisplayCachingAndAccessibility() {
+        var firstProps = properties
+        firstProps["Amperage"] = 1000 // 30W in - 12.0W battery = 18.0W system
+        var secondProps = properties
+        secondProps["Amperage"] = 980 // 30W in - 11.76W battery = 18.24W system -> rounds to 18W
+        let firstModel = MenuBarDisplayModel(BatteryService.reading(from: firstProps)!)
+        let secondModel = MenuBarDisplayModel(BatteryService.reading(from: secondProps)!)
+        assert(firstModel == secondModel, "Identical formatted menu bar readings should coalesce redraws")
+        assert(firstModel.accessibilityDescription == "Charger 30 watts, Battery 77 percent, Using 18 watts")
+
+        let image = MenuBarRenderer.renderLabel(firstModel)
+        assert(image.isTemplate)
+        assert(image.accessibilityDescription == firstModel.accessibilityDescription)
+        assert(image.size.width > 0 && image.size.height == 18)
+
+        var batteryProps = properties
+        batteryProps["ExternalConnected"] = false
+        batteryProps["IsCharging"] = false
+        batteryProps["Amperage"] = -1000
+        let batteryModel = MenuBarDisplayModel(BatteryService.reading(from: batteryProps)!)
+        assert(batteryModel != firstModel)
+        assert(batteryModel.deliveringText == nil)
+        assert(batteryModel.accessibilityDescription == "Battery 77 percent, Using 12 watts")
     }
 
     private static func drainPublications() async {

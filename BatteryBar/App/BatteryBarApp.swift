@@ -3,52 +3,69 @@ import SwiftUI
 import Combine
 
 @MainActor
-class AppDelegate: NSObject, NSApplicationDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let appState = AppState()
     let updateChecker = UpdateChecker()
+    let energyMonitor = EnergyHogMonitor()
 
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var cancellable: AnyCancellable?
+    private var lastMenuBarModel: MenuBarDisplayModel?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
             button.title = "--"
+            button.setAccessibilityTitle("Battery data unavailable")
             button.target = self
             button.action = #selector(togglePopover)
         }
 
         popover = NSPopover()
         popover.behavior = .transient
-        let checker = updateChecker
+        popover.delegate = self
         let panelController = NSHostingController(
-            rootView: DetailPanel(appState: appState, updateChecker: updateChecker)
-                .task { await checker.checkIfNeeded() }
+            rootView: DetailPanel(
+                appState: appState,
+                updateChecker: updateChecker,
+                energyMonitor: energyMonitor
+            )
         )
 
         panelController.sizingOptions = [.preferredContentSize]
         popover.contentViewController = panelController
 
         cancellable = appState.$smoothedReading
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] reading in
                 self?.updateStatusBar(reading)
             }
 
         appState.start()
         CrashGuard.install()
+        Task { [weak self] in
+            await self?.updateChecker.checkIfNeeded()
+        }
     }
 
     private func updateStatusBar(_ reading: BatteryReading?) {
         guard let button = statusItem.button else { return }
-        if let r = reading {
-            button.image = MenuBarRenderer.renderLabel(r)
-            button.title = ""
-        } else {
-            button.image = nil
-            button.title = "--"
+        guard let reading else {
+            if lastMenuBarModel != nil || button.image != nil || button.title != "--" {
+                lastMenuBarModel = nil
+                button.image = nil
+                button.title = "--"
+                button.setAccessibilityTitle("Battery data unavailable")
+            }
+            return
         }
+
+        let model = MenuBarDisplayModel(reading)
+        guard model != lastMenuBarModel else { return }
+        lastMenuBarModel = model
+        button.image = MenuBarRenderer.renderLabel(model)
+        button.title = ""
+        button.setAccessibilityTitle(model.accessibilityDescription)
     }
 
     @objc private func togglePopover() {
@@ -61,9 +78,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func popoverWillShow(_ notification: Notification) {
+        energyMonitor.setPanelVisible(true)
+        Task { [weak self] in
+            await self?.updateChecker.checkIfNeeded()
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        energyMonitor.setPanelVisible(false)
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
-        CrashGuard.markCleanExit()
+        energyMonitor.stopPolling()
         appState.prepareForTermination()
+        CrashGuard.markCleanExit()
     }
 }
 

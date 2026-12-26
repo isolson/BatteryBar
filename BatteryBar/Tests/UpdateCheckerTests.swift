@@ -48,19 +48,52 @@ enum UpdateCheckerTests {
         let migrated = UpdateChecker(session: session, defaults: defaults, currentVersion: "1.0")
         await migrated.checkIfNeeded()
         assert(migrated.updateAvailable)
+
+        // Repeated failures must back off instead of hitting GitHub on every popover open.
+        defaults.removeObject(forKey: "validatedRelease")
+        var now = ContinuousClock.now
+        let backoffChecker = UpdateChecker(session: session, defaults: defaults, currentVersion: "1.0", clock: { now })
+        ReleaseResponse.status = 503
+        ReleaseResponse.headers = [:]
+        ReleaseResponse.requestCount = 0
+        await backoffChecker.checkIfNeeded()
+        assert(ReleaseResponse.requestCount == 1)
+        await backoffChecker.checkIfNeeded()
+        assert(ReleaseResponse.requestCount == 1, "Failed update check must observe cooldown")
+
+        now = now.advanced(by: .seconds(16 * 60))
+        ReleaseResponse.status = 429
+        ReleaseResponse.headers = ["Retry-After": "120"]
+        await backoffChecker.checkIfNeeded()
+        assert(ReleaseResponse.requestCount == 2)
+        now = now.advanced(by: .seconds(60))
+        await backoffChecker.checkIfNeeded()
+        assert(ReleaseResponse.requestCount == 2, "Rate-limited check must honor Retry-After")
+
+        now = now.advanced(by: .seconds(61))
+        ReleaseResponse.status = 200
+        ReleaseResponse.headers = [:]
+        await backoffChecker.checkIfNeeded()
+        assert(ReleaseResponse.requestCount == 3 && backoffChecker.updateAvailable)
+
         print("Update checks passed for versions 1.0 and 1.1.0.")
     }
 }
 
 private final class ReleaseResponse: URLProtocol {
-    static var body: String?
-    static var status = 200
+    nonisolated(unsafe) static var body: String?
+    nonisolated(unsafe) static var status = 200
+    nonisolated(unsafe) static var headers: [String: String] = [:]
+    nonisolated(unsafe) static var requestCount = 0
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
+        Self.requestCount += 1
         assert(request.url?.absoluteString == "https://api.github.com/repos/isolson/BatteryBar/releases/latest")
+        var allHeaders = ["Content-Type": "application/json"]
+        for (k, v) in Self.headers { allHeaders[k] = v }
         let response = HTTPURLResponse(url: request.url!, statusCode: Self.status, httpVersion: nil,
-                                       headerFields: ["Content-Type": "application/json"])!
+                                       headerFields: allHeaders)!
         let body = Data((Self.body ?? """
         {"tag_name":"v1.1.0","html_url":"https://github.com/isolson/BatteryBar/releases/tag/v1.1.0"}
         """).utf8)
