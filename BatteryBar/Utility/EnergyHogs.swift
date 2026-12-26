@@ -141,13 +141,39 @@ final class EnergyHogMonitor: ObservableObject {
     }
 
     private static func identifyApps(_ processes: [EnergyProcessSample]) -> [EnergyHog] {
-        // Build map of running apps by PID for name/icon lookup
-        let runningApps = NSWorkspace.shared.runningApplications
-        var appByPID: [pid_t: NSRunningApplication] = [:]
-        for app in runningApps {
-            appByPID[app.processIdentifier] = app
+        var byPID: [pid_t: NSRunningApplication] = [:]
+        var byPath: [String: NSRunningApplication] = [:]
+        var byName: [String: NSRunningApplication] = [:]
+        for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier != nil {
+            byPID[app.processIdentifier] = app
+            if let path = app.bundleURL?.path { byPath[path] = app }
+            if let name = app.localizedName { byName[name] = app }
         }
 
+        var apps: [String: NSRunningApplication] = [:]
+        let ranked = rankedBundleIDs(processes) { sample in
+            // A nested helper can have its own PID and bundle identifier.
+            var owner: NSRunningApplication?
+            if let end = sample.comm.range(of: ".app/")?.upperBound {
+                owner = byPath[String(sample.comm[..<end].dropLast())]
+            }
+            let name = (sample.comm as NSString).lastPathComponent
+                .replacingOccurrences(of: " Helper", with: "")
+                .replacingOccurrences(of: " (Renderer)", with: "")
+                .replacingOccurrences(of: " (GPU)", with: "")
+            guard let app = owner ?? byPID[sample.pid] ?? byName[name],
+                  let id = app.bundleIdentifier else { return nil }
+            apps[id] = app
+            return id
+        }
+        return ranked.compactMap { id in
+            guard let app = apps[id] else { return nil }
+            return EnergyHog(id: app.processIdentifier, name: app.localizedName ?? id, icon: app.icon)
+        }
+    }
+
+    static func rankedBundleIDs(_ processes: [EnergyProcessSample],
+                                resolve: (EnergyProcessSample) -> String?) -> [String] {
         // System processes to exclude
         let excludedNames: Set<String> = [
             "WindowServer", "kernel_task", "loginwindow", "launchd",
@@ -155,49 +181,15 @@ final class EnergyHogMonitor: ObservableObject {
             "hidd", "coreaudiod", "bluetoothd", "diskarbitrationd"
         ]
 
-        // Group by app: find the NSRunningApplication for each PID, group by bundle
-        var appGroups: [String: (name: String, icon: NSImage?, totalCPU: Double, pid: pid_t)] = [:]
-
-        for proc in processes where proc.cpu >= 5 {
-            guard !excludedNames.contains((proc.comm as NSString).lastPathComponent) else { continue }
-            if let app = appByPID[proc.pid], let bundleID = app.bundleIdentifier {
-                let name = app.localizedName ?? (proc.comm as NSString).lastPathComponent
-                if var existing = appGroups[bundleID] {
-                    existing.totalCPU += proc.cpu
-                    appGroups[bundleID] = existing
-                } else {
-                    appGroups[bundleID] = (name: name, icon: app.icon, totalCPU: proc.cpu, pid: proc.pid)
-                }
-            } else {
-                // Try to find parent app by checking if any running app's PID group includes this
-                // Fall back to looking up by executable path
-                let procName = (proc.comm as NSString).lastPathComponent
-                    .replacingOccurrences(of: " Helper", with: "")
-                    .replacingOccurrences(of: " (Renderer)", with: "")
-                    .replacingOccurrences(of: " (GPU)", with: "")
-
-                // Try matching by name
-                if let app = runningApps.first(where: {
-                    $0.localizedName == procName || $0.bundleIdentifier?.contains(procName.lowercased()) == true
-                }), let bundleID = app.bundleIdentifier {
-                    let name = app.localizedName ?? procName
-                    if var existing = appGroups[bundleID] {
-                        existing.totalCPU += proc.cpu
-                        appGroups[bundleID] = existing
-                    } else {
-                        appGroups[bundleID] = (name: name, icon: app.icon, totalCPU: proc.cpu, pid: proc.pid)
-                    }
-                }
-                // Skip processes we can't match to a user-facing app
-            }
+        var totals: [String: Double] = [:]
+        for sample in processes where sample.cpu > 0 {
+            guard !excludedNames.contains((sample.comm as NSString).lastPathComponent),
+                  let id = resolve(sample) else { continue }
+            totals[id, default: 0] += sample.cpu
         }
-
-        // Sort by total CPU, take top N
-        let sorted = appGroups.values
-            .sorted { $0.totalCPU > $1.totalCPU }
+        return totals.filter { $0.value >= 5 }
+            .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
             .prefix(3)
-
-        let result = sorted.map { EnergyHog(id: $0.pid, name: $0.name, icon: $0.icon) }
-        return result
+            .map(\.key)
     }
 }

@@ -14,6 +14,7 @@ enum BatteryServiceTests {
         testPackTemperature()
         testUnavailableMeasurements()
         testSignedCurrentAndUnavailablePower()
+        try testMissingElectricalMeasurements()
         testFullChargeStatus()
         try testHistoryCompatibility()
         try await testReadFailureAndRecovery()
@@ -105,8 +106,44 @@ enum BatteryServiceTests {
         assert(zero.temperatureCelsius == nil && zero.batteryHealth == nil)
     }
 
+    private static func testMissingElectricalMeasurements() throws {
+        for key in ["Voltage", "Amperage"] {
+            var props = properties
+            props.removeValue(forKey: key)
+            let ac = BatteryService.reading(from: props)!
+            assert(ac.deliveringWatts == 30 && ac.consumptionWatts == nil)
+            assert(BatteryFormatters.formatWattsNumber(ac.consumptionWatts) == "--")
+            if key == "Voltage" {
+                assert(BatteryFormatters.formatVoltage(ac.voltageVolts) == "Unavailable")
+            } else {
+                assert(BatteryFormatters.formatAmperage(ac.amperageAmps) == "Unavailable")
+            }
+            props.removeValue(forKey: "PowerTelemetryData")
+            assert(BatteryService.reading(from: props)!.chargeWatts == nil)
+            props["ExternalConnected"] = false
+            props["IsCharging"] = false
+            let battery = BatteryService.reading(from: props)!
+            assert(battery.consumptionWatts == nil)
+            let restored = try JSONDecoder().decode(BatteryReading.self, from: JSONEncoder().encode(battery))
+            assert(restored.consumptionWatts == nil)
+        }
+        var props = properties
+        props["Voltage"] = 0
+        assert(BatteryService.reading(from: props)!.consumptionWatts == nil)
+    }
+
     private static func testFullChargeStatus() {
         var props = properties
+        props["IsCharging"] = false
+        props["ChargerData"] = ["ChargingCurrent": 1000]
+        for watts in [20, 60] {
+            props["AppleRawAdapterDetails"] = [["Watts": watts]]
+            guard case .notCharging = BatteryService.reading(from: props)!.chargingBottleneck else {
+                assertionFailure("Charger settings must not override the reported charging state")
+                return
+            }
+        }
+        props = properties
         props["CurrentCapacity"] = 99
         props["AvgTimeToFull"] = 12
         let nearFull = BatteryService.reading(from: props)!
@@ -221,6 +258,16 @@ enum BatteryServiceTests {
         await drainPublications()
         assert(state.smoothedReading?.systemPowerIn == 60000)
         assert(state.smoothedReading?.amperage == 2000)
+
+        next.removeValue(forKey: "Amperage")
+        service.readBattery()
+        await drainPublications()
+        assert(state.smoothedReading?.amperage == nil)
+        assert(state.smoothedReading?.consumptionWatts == nil)
+        next["Amperage"] = 1000
+        service.readBattery()
+        await drainPublications()
+        assert(state.smoothedReading?.consumptionWatts == 48)
 
         next["IsCharging"] = false
         next["Amperage"] = 0

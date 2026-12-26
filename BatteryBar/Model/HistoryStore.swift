@@ -1,13 +1,11 @@
 import Foundation
 import AppKit
 
-class HistoryStore: ObservableObject {
-    @Published private(set) var readings: [BatteryReading] = []
-    @Published private(set) var graphReadings: [BatteryReading] = []
+final class HistoryStore {
+    private(set) var readings: [BatteryReading] = []
     private let persistenceURL: URL
     private var saveTimer: Timer?
     private var resignObserver: Any?
-    private var lastGraphUpdate: Date = .distantPast
     private var canSaveHistory = true
 
     // 7 days max. Downsampling keeps this manageable:
@@ -39,15 +37,10 @@ class HistoryStore: ObservableObject {
         readings.append(reading)
         if outOfOrder { readings.sort { $0.timestamp < $1.timestamp } }
         pruneAndDownsample()
-        updateGraphReadingsIfNeeded()
     }
 
-    private func updateGraphReadingsIfNeeded() {
-        let now = Date()
-        guard now.timeIntervalSince(lastGraphUpdate) >= 5 else { return }
-        lastGraphUpdate = now
-        let raw = readingsForTimeframe(.threeHours)
-        graphReadings = downsampleForDisplay(raw, targetCount: 30)
+    var graphReadings: [BatteryReading] {
+        downsampleForDisplay(readingsForTimeframe(.threeHours), targetCount: 30)
     }
 
     func saveToDisk() {
@@ -90,52 +83,26 @@ class HistoryStore: ObservableObject {
     private func pruneAndDownsample() {
         let now = Date()
 
-        // Remove anything older than 7 days
-        readings.removeAll { !isValid($0, now: now) || now.timeIntervalSince($0.timestamp) > maxAge }
-
-        // Downsample: entries older than 24h → keep 1 per 5min
-        downsampleRange(olderThan: 24 * 3600, interval: 300, now: now)
-        // Entries older than 1h → keep 1 per 1min
-        downsampleRange(olderThan: 3600, interval: 60, now: now)
+        // Readings are sorted. Keep the first sample in each fixed time bucket
+        // so a newly aged sample cannot move the previous bucket's boundary.
+        var lastMinute: Double?
+        var lastFiveMinutes: Double?
+        readings.removeAll { reading in
+            let age = now.timeIntervalSince(reading.timestamp)
+            guard isValid(reading, now: now), age <= maxAge else { return true }
+            let seconds = reading.timestamp.timeIntervalSinceReferenceDate
+            if age > 24 * 3600 {
+                let bucket = floor(seconds / 300)
+                if bucket == lastFiveMinutes { return true }
+                lastFiveMinutes = bucket
+            } else if age > 3600 {
+                let bucket = floor(seconds / 60)
+                if bucket == lastMinute { return true }
+                lastMinute = bucket
+            }
+            return false
+        }
         if readings.count > maxReadings { readings.removeFirst(readings.count - maxReadings) }
-    }
-
-    private func downsampleRange(olderThan ageThreshold: TimeInterval, interval: TimeInterval, now: Date) {
-        let cutoff = now.addingTimeInterval(-ageThreshold)
-        let oldIndices = readings.indices.filter { readings[$0].timestamp < cutoff }
-        guard oldIndices.count > 1 else { return }
-
-        // Group old readings into buckets by interval
-        var buckets: [[Int]] = []
-        var currentBucket: [Int] = [oldIndices[0]]
-        var bucketStart = readings[oldIndices[0]].timestamp
-
-        for i in 1..<oldIndices.count {
-            let idx = oldIndices[i]
-            if readings[idx].timestamp.timeIntervalSince(bucketStart) < interval {
-                currentBucket.append(idx)
-            } else {
-                buckets.append(currentBucket)
-                currentBucket = [idx]
-                bucketStart = readings[idx].timestamp
-            }
-        }
-        buckets.append(currentBucket)
-
-        // For each bucket with multiple entries, keep only the one closest to bucket midpoint
-        var indicesToRemove = Set<Int>()
-        for bucket in buckets where bucket.count > 1 {
-            let keepIdx = bucket[bucket.count / 2] // keep middle entry
-            for idx in bucket where idx != keepIdx {
-                indicesToRemove.insert(idx)
-            }
-        }
-
-        if !indicesToRemove.isEmpty {
-            readings = readings.enumerated()
-                .filter { !indicesToRemove.contains($0.offset) }
-                .map { $0.element }
-        }
     }
 
     // MARK: - Persistence
@@ -164,7 +131,6 @@ class HistoryStore: ObservableObject {
             if valid.count != loaded.count { preserveInvalidHistory() }
             readings = valid.sorted { $0.timestamp < $1.timestamp }
             pruneAndDownsample()
-            updateGraphReadingsIfNeeded()
         } catch {
             preserveInvalidHistory()
             print("BatteryBar: Failed to load history: \(error)")

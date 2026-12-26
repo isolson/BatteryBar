@@ -14,6 +14,7 @@ enum HistoryStoreTests {
         try testFailedBackupDisablesSaves()
         try testTimestampValidationAndOrdering()
         try testStorageBounds()
+        try testIncrementalRetention()
         testDisplayDownsampling()
         print("History recovery, storage bounds, and downsampling tests passed.")
     }
@@ -121,6 +122,34 @@ enum HistoryStoreTests {
             assert(store.readings.first?.id == many[1].id)
             assert(store.readings.last?.id == many.last?.id)
         }
+    }
+
+    private static func testIncrementalRetention() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("history.json")
+        let store = HistoryStore(persistenceURL: url)
+        let anchor = floor(Date().timeIntervalSinceReferenceDate / 300) * 300
+        var entry = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            BatteryService.reading(from: properties)!
+        )) as! [String: Any]
+        // Feed one newly eligible reading at a time, just as continuous polling does.
+        for age in [26 * 3600, 2 * 3600] {
+            for offset in stride(from: 0, to: 3600, by: 5) {
+                entry["timestamp"] = anchor - Double(age) + Double(offset)
+                entry["id"] = UUID().uuidString
+                let data = try JSONSerialization.data(withJSONObject: entry)
+                store.append(try JSONDecoder().decode(BatteryReading.self, from: data))
+            }
+        }
+        let older = store.readings.filter { $0.timestamp.timeIntervalSinceReferenceDate < anchor - 86400 }
+        assert(older.count == 12, "Keep one sample every five minutes after a day")
+        assert(store.readings.count == 12 + 60, "Keep one sample per minute after an hour")
+        assert(store.graphReadings.count == 30)
+        assert(store.graphReadings.last?.id == store.readings.last?.id)
+        store.saveToDisk()
+        let restored = HistoryStore(persistenceURL: url)
+        assert(restored.readings.map(\.id) == store.readings.map(\.id))
     }
 
     private static func testDisplayDownsampling() {

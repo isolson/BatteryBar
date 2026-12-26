@@ -92,7 +92,7 @@ private func extractSegments(_ readings: [BatteryReading], gapThreshold: TimeInt
         let type: SegmentType?
         if isGap {
             type = nil // gap = sleep, baseline only
-        } else if r.isCharging && r.chargeWatts > 0.5 {
+        } else if r.isCharging && (r.chargeWatts ?? 0) > 0.5 {
             type = .charging
         } else if !r.externalConnected && (r.consumptionWatts ?? 0) > 0.5 {
             type = .onBattery
@@ -134,7 +134,7 @@ struct BatteryGraph: View {
         let smoothed = smoothedSOCValues(history)
 
         // Compute max values for normalization
-        let maxChargeW = max(history.map { $0.chargeWatts }.max() ?? 1, 1)
+        let maxChargeW = max(history.compactMap { $0.chargeWatts }.max() ?? 1, 1)
         let maxConsumptionW = max(history.compactMap { $0.consumptionWatts }.max() ?? 1, 1)
 
         // Empty chart for axis labels + coordinate system
@@ -235,7 +235,8 @@ struct BatteryGraph: View {
                             for idx in seg.startIndex...seg.endIndex {
                                 guard let pt = screenPoints[idx] else { continue }
                                 let r = history[idx]
-                                let ratio = CGFloat(min(r.chargeWatts / maxChargeW, 1.0))
+                                guard let charge = r.chargeWatts else { continue }
+                                let ratio = CGFloat(min(charge / maxChargeW, 1.0))
                                 let barHeight = max(ratio * maxBarHeight, 2)
 
                                 let leftX: CGFloat
@@ -300,8 +301,8 @@ struct BatteryGraph: View {
                         .foregroundStyle(.secondary)
                     Text("Battery: \(r.socPercent)%")
                         .foregroundStyle(.green)
-                    if r.chargeWatts > 0 {
-                        Text("Charging: \(BatteryFormatters.formatWatts(r.chargeWatts))")
+                    if let charge = r.chargeWatts, charge > 0 {
+                        Text("Charging: \(BatteryFormatters.formatWatts(charge))")
                             .foregroundStyle(.orange)
                     }
                     Text("Using: \(BatteryFormatters.formatWatts(r.consumptionWatts))")

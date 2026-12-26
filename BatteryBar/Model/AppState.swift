@@ -3,7 +3,6 @@ import Combine
 
 class AppState: ObservableObject {
     @Published var latestReading: BatteryReading?
-    @Published var history: [BatteryReading] = []
     let historyStore: HistoryStore
 
     /// 3-point rolling average for menu bar display
@@ -30,10 +29,6 @@ class AppState: ObservableObject {
                 self.updateSmoothed(reading)
             }
             .store(in: &cancellables)
-
-        historyStore.$readings
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$history)
     }
 
     func start() {
@@ -46,6 +41,8 @@ class AppState: ObservableObject {
             if previous.externalConnected != reading.externalConnected
                 || previous.isCharging != reading.isCharging
                 || (previous.systemPowerIn == nil) != (reading.systemPowerIn == nil)
+                || (previous.amperage == nil) != (reading.amperage == nil)
+                || (previous.voltage == nil) != (reading.voltage == nil)
                 || gap < 0 || gap > 15 {
                 recentReadings.removeAll()
             }
@@ -60,7 +57,7 @@ class AppState: ObservableObject {
             currentCapacity: reading.currentCapacity,
             maxCapacity: reading.maxCapacity,
             voltage: reading.voltage,
-            amperage: Self.average(recentReadings.map(\.amperage))!,
+            amperage: Self.average(recentReadings.compactMap(\.amperage)),
             instantAmperage: reading.instantAmperage,
             isCharging: reading.isCharging,
             externalConnected: reading.externalConnected,

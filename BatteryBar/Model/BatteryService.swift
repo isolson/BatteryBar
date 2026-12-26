@@ -125,10 +125,10 @@ class BatteryService: ObservableObject {
         let signedBatteryPower = telemetry?["BatteryPower"] as? Int64
             ?? Int64(bitPattern: telemetry?["BatteryPower"] as? UInt64 ?? 0)
 
-        func signedCurrent(_ key: String) -> Int {
+        func signedCurrent(_ key: String) -> Int? {
             if let value = props[key] as? Int { return value }
             // IOKit can expose a negative signed value as its unsigned bit pattern.
-            return Int(truncatingIfNeeded: props[key] as? UInt64 ?? 0)
+            return (props[key] as? UInt64).map { Int(truncatingIfNeeded: $0) }
         }
 
         let powerIn = (telemetry?["SystemPowerIn"] as? Int).flatMap { $0 >= 0 ? $0 : nil }
@@ -147,7 +147,7 @@ class BatteryService: ObservableObject {
             timestamp: Date(),
             currentCapacity: currentCapacity,
             maxCapacity: props["MaxCapacity"] as? Int ?? 100,
-            voltage: props["Voltage"] as? Int ?? 0,
+            voltage: (props["Voltage"] as? Int).flatMap { $0 > 0 ? $0 : nil },
             amperage: signedCurrent("Amperage"),
             instantAmperage: signedCurrent("InstantAmperage"),
             isCharging: props["IsCharging"] as? Bool ?? false,

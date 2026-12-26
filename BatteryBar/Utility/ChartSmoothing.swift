@@ -34,9 +34,9 @@ private func selectRepresentative(_ window: [BatteryReading], prev: BatteryReadi
     // Always preserve charging readings
     var maxCharge = window[0]
     for r in window {
-        if r.chargeWatts > maxCharge.chargeWatts { maxCharge = r }
+        if (r.chargeWatts ?? 0) > (maxCharge.chargeWatts ?? 0) { maxCharge = r }
     }
-    if maxCharge.isCharging && maxCharge.chargeWatts > 0 {
+    if maxCharge.isCharging && (maxCharge.chargeWatts ?? 0) > 0 {
         return maxCharge
     }
 

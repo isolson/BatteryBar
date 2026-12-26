@@ -4,6 +4,7 @@ import Foundation
 enum EnergyHogsTests {
     static func runAll() async {
         testProcessParsing()
+        testAppTotals()
         await testSuccessfulQuery()
         await testTimeoutAndCancellation()
         await testRefreshDoesNotOverlap()
@@ -25,6 +26,23 @@ enum EnergyHogsTests {
             EnergyProcessSample(pid: 123, cpu: 12.5, comm: "/Applications/Example  App.app/Contents/MacOS/Example  App"),
             EnergyProcessSample(pid: 127, cpu: 0, comm: "/idle")
         ])
+    }
+
+    private static func testAppTotals() {
+        var samples = (1...10).map {
+            EnergyProcessSample(pid: Int32($0), cpu: 4, comm: "Browser Helper")
+        }
+        samples += [
+            .init(pid: 11, cpu: 30, comm: "Editor"),
+            .init(pid: 12, cpu: 5, comm: "Mail"),
+            .init(pid: 13, cpu: 4, comm: "Idle"),
+            .init(pid: 14, cpu: 90, comm: "WindowServer")
+        ]
+        let ranked = EnergyHogMonitor.rankedBundleIDs(samples) {
+            $0.pid <= 10 ? "Browser" : $0.comm
+        }
+        assert(ranked == ["Browser", "Editor", "Mail"])
+        assert(EnergyHogMonitor.rankedBundleIDs([samples[0]]) { $0.comm }.isEmpty)
     }
 
     private static func testSuccessfulQuery() async {
