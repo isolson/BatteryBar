@@ -3,7 +3,7 @@ import SwiftUI
 
 // MARK: - Charging Bottleneck
 
-enum ChargingBottleneck {
+enum ChargingBottleneck: Sendable {
     case limitedByCharger(adapterW: Int)
     case limitedByChargerOrCable(adapterW: Int, deliveringW: Int)
     case limitedByLaptop
@@ -15,7 +15,7 @@ enum ChargingBottleneck {
     case none
 }
 
-struct BatteryReading: Codable, Identifiable {
+struct BatteryReading: Codable, Identifiable, Sendable {
     let id: UUID
     let timestamp: Date
 

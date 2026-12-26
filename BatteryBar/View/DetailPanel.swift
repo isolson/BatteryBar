@@ -3,8 +3,8 @@ import SwiftUI
 struct DetailPanel: View {
     @ObservedObject var appState: AppState
     @ObservedObject var updateChecker: UpdateChecker
+    @ObservedObject var energyMonitor: EnergyHogMonitor
     @State private var showDetails = true
-    @StateObject private var energyMonitor = EnergyHogMonitor()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -116,8 +116,8 @@ struct DetailPanel: View {
         .padding(10)
         .frame(width: 280)
         .fixedSize(horizontal: false, vertical: true)
-        .task(id: showDetails) {
-            if showDetails { await energyMonitor.poll() }
+        .onChange(of: showDetails) { expanded in
+            energyMonitor.setDetailsExpanded(expanded)
         }
     }
 

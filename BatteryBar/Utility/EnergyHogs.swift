@@ -97,31 +97,86 @@ final class EnergyProcessQuery: @unchecked Sendable {
 final class EnergyHogMonitor: ObservableObject {
     @Published private(set) var hogs: [EnergyHog] = []
     private let query: @Sendable () async -> [EnergyProcessSample]?
+    private let clock: () -> ContinuousClock.Instant
+    private let refreshInterval: Duration
     private var isRefreshing = false
-    private var lastRefresh = Date.distantPast
+    private var lastRefreshInstant: ContinuousClock.Instant?
+    private var isPanelVisible = false
+    private var isDetailsExpanded = true
+    private var isPollingActive = false
+    private var pollTask: Task<Void, Never>?
 
-    init(query: @escaping @Sendable () async -> [EnergyProcessSample]? = { await EnergyHogMonitor.readProcesses() }) {
+    init(
+        query: @escaping @Sendable () async -> [EnergyProcessSample]? = { await EnergyHogMonitor.readProcesses() },
+        clock: @escaping () -> ContinuousClock.Instant = { .now },
+        refreshInterval: Duration = .seconds(10)
+    ) {
         self.query = query
+        self.clock = clock
+        self.refreshInterval = refreshInterval
     }
 
-    /// SwiftUI cancels this task when the panel or expanded details disappear.
-    func poll() async {
-        while !Task.isCancelled {
-            await refresh()
-            do { try await Task.sleep(nanoseconds: 10_000_000_000) }
-            catch { return }
+    var isPolling: Bool { isPollingActive }
+
+    func setPanelVisible(_ visible: Bool) {
+        guard isPanelVisible != visible else { return }
+        isPanelVisible = visible
+        updatePollingState()
+    }
+
+    func setDetailsExpanded(_ expanded: Bool) {
+        guard isDetailsExpanded != expanded else { return }
+        isDetailsExpanded = expanded
+        updatePollingState()
+    }
+
+    func stopPolling() {
+        isPollingActive = false
+        pollTask?.cancel()
+    }
+
+    private func updatePollingState() {
+        if isPanelVisible && isDetailsExpanded {
+            guard !isPollingActive else { return }
+            isPollingActive = true
+            let previousTask = pollTask
+            // Await any cancelling prior task so rapid close/reopen never spins
+            // waiting for `isRefreshing` to clear, and capture `self` weakly per turn.
+            pollTask = Task { [weak self] in
+                await previousTask?.value
+                while !Task.isCancelled {
+                    guard let self else { return }
+                    await self.refresh()
+                    guard !Task.isCancelled else { return }
+                    let delay = self.nextPollDelay()
+                    do { try await Task.sleep(for: delay, clock: .continuous) }
+                    catch { return }
+                }
+            }
+        } else {
+            stopPolling()
         }
     }
 
+    private func nextPollDelay() -> Duration {
+        guard let lastRefreshInstant else { return refreshInterval }
+        let elapsed = lastRefreshInstant.duration(to: clock())
+        if elapsed < .zero { return refreshInterval }
+        if elapsed >= refreshInterval { return .milliseconds(100) }
+        return max(refreshInterval - elapsed, .milliseconds(100))
+    }
+
     func refresh() async {
-        guard !Task.isCancelled, !isRefreshing,
-              Date().timeIntervalSince(lastRefresh) >= 10 else { return }
+        guard !Task.isCancelled, !isRefreshing else { return }
+        if let lastRefreshInstant, lastRefreshInstant.duration(to: clock()) < refreshInterval {
+            return
+        }
         isRefreshing = true
         defer { isRefreshing = false }
         let processes = await query()
         guard !Task.isCancelled else { return }
         hogs = processes.map(Self.identifyApps) ?? []
-        lastRefresh = Date()
+        lastRefreshInstant = clock()
     }
 
     nonisolated static func readProcesses() async -> [EnergyProcessSample]? {
@@ -181,10 +236,11 @@ final class EnergyHogMonitor: ObservableObject {
             "hidd", "coreaudiod", "bluetoothd", "diskarbitrationd"
         ]
 
+        let selfBundleID = Bundle.main.bundleIdentifier
         var totals: [String: Double] = [:]
         for sample in processes where sample.cpu > 0 {
             guard !excludedNames.contains((sample.comm as NSString).lastPathComponent),
-                  let id = resolve(sample) else { continue }
+                  let id = resolve(sample), id != selfBundleID else { continue }
             totals[id, default: 0] += sample.cpu
         }
         return totals.filter { $0.value >= 5 }

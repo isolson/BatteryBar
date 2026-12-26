@@ -31,12 +31,12 @@ enum BatteryFormatters {
     }
 
     static func formatVoltage(_ volts: Double?) -> String {
-        guard let volts else { return "Unavailable" }
+        guard let volts, volts.isFinite else { return "Unavailable" }
         return String(format: "%.2fV", volts)
     }
 
     static func formatAmperage(_ amps: Double?) -> String {
-        guard let amps else { return "Unavailable" }
+        guard let amps, amps.isFinite else { return "Unavailable" }
         return String(format: "%.2fA", amps)
     }
 

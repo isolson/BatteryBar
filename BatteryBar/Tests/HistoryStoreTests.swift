@@ -8,13 +8,16 @@ enum HistoryStoreTests {
         "ExternalConnected": false, "IsCharging": false
     ]
 
-    static func runAll() throws {
+    static func runAll() async throws {
         try testPartialRecoveryAndBackup()
         try testTruncatedFileBackup()
         try testFailedBackupDisablesSaves()
         try testTimestampValidationAndOrdering()
         try testStorageBounds()
         try testIncrementalRetention()
+        try await testBackgroundSaveAndDirtyTracking()
+        try await testCoalescedBackgroundSavesAndSyncBarrier()
+        try await testFailedBackgroundSaveRetriesAfterBackoff()
         testDisplayDownsampling()
         print("History recovery, storage bounds, and downsampling tests passed.")
     }
@@ -150,6 +153,138 @@ enum HistoryStoreTests {
         store.saveToDisk()
         let restored = HistoryStore(persistenceURL: url)
         assert(restored.readings.map(\.id) == store.readings.map(\.id))
+    }
+
+    private static func testBackgroundSaveAndDirtyTracking() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("history.json")
+        let store = HistoryStore(persistenceURL: url)
+        defer { store.stop() }
+        assert(!store.hasUnsavedChanges)
+
+        // Clean stores must not touch disk on background OR synchronous save.
+        store.saveToDiskInBackground()
+        store.saveToDisk()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        assert(!FileManager.default.fileExists(atPath: url.path), "Clean store should not create an empty history file")
+
+        let first = BatteryService.reading(from: properties)!
+        store.append(first)
+        assert(store.hasUnsavedChanges)
+        store.saveToDiskInBackground()
+        for _ in 0..<100 where store.hasUnsavedChanges {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        assert(!store.hasUnsavedChanges, "Background save should clear dirty state")
+        let savedFirst = try JSONDecoder().decode([BatteryReading].self, from: Data(contentsOf: url))
+        assert(savedFirst.map(\.id) == [first.id])
+
+        // Throttled resign saves skip writing again immediately; sync save flushes immediately.
+        let second = BatteryService.reading(from: properties)!
+        store.append(second)
+        store.saveToDiskInBackground(minimumInterval: .seconds(60))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        assert(store.hasUnsavedChanges, "Throttled resign save should defer repeated writes")
+        store.saveToDisk()
+        assert(!store.hasUnsavedChanges)
+        let savedBoth = try JSONDecoder().decode([BatteryReading].self, from: Data(contentsOf: url))
+        assert(savedBoth.map(\.id) == [first.id, second.id])
+    }
+
+    private static func testCoalescedBackgroundSavesAndSyncBarrier() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("history.json")
+
+        let enteredFirstWrite = DispatchSemaphore(value: 0)
+        let releaseFirstWrite = DispatchSemaphore(value: 0)
+        let writeCountLock = NSLock()
+        nonisolated(unsafe) var writeCounts: [Int] = []
+
+        let store = HistoryStore(persistenceURL: url, writer: { readings, target in
+            let index = writeCountLock.withLock { () -> Int in
+                let i = writeCounts.count
+                writeCounts.append(readings.count)
+                return i
+            }
+            if index == 0 {
+                enteredFirstWrite.signal()
+                _ = releaseFirstWrite.wait(timeout: .now() + 2)
+            }
+            return HistoryStore.writeSnapshot(readings, to: target)
+        })
+        defer { store.stop() }
+
+        store.append(BatteryService.reading(from: properties)!)
+        store.saveToDiskInBackground()
+        assert(enteredFirstWrite.wait(timeout: .now() + 2) == .success)
+
+        // Burst of saves while write #1 is blocked must coalesce into a single follow-up write.
+        for _ in 0..<4 {
+            store.append(BatteryService.reading(from: properties)!)
+            store.saveToDiskInBackground()
+        }
+        releaseFirstWrite.signal()
+
+        for _ in 0..<100 where store.isBackgroundSaveInFlight || store.hasUnsavedChanges {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        assert(!store.hasUnsavedChanges && !store.isBackgroundSaveInFlight)
+        let recorded = writeCountLock.withLock { writeCounts }
+        assert(recorded == [1, 5], "Expected exactly one coalesced follow-up write, got \(recorded)")
+
+        // Calling synchronous saveToDisk when clean must not perform another write.
+        store.saveToDisk()
+        let afterCleanSync = writeCountLock.withLock { writeCounts }
+        assert(afterCleanSync == [1, 5], "Clean synchronous save must not rewrite unchanged history")
+    }
+
+    private static func testFailedBackgroundSaveRetriesAfterBackoff() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("history.json")
+
+        var now = ContinuousClock.now
+        let stateLock = NSLock()
+        nonisolated(unsafe) var shouldSucceed = false
+        nonisolated(unsafe) var attempts = 0
+
+        let store = HistoryStore(
+            persistenceURL: url,
+            clock: { now },
+            writer: { readings, target in
+                let ok = stateLock.withLock { () -> Bool in
+                    attempts += 1
+                    return shouldSucceed
+                }
+                return ok ? HistoryStore.writeSnapshot(readings, to: target) : false
+            }
+        )
+        defer { store.stop() }
+
+        store.append(BatteryService.reading(from: properties)!)
+        store.saveToDiskInBackground()
+        for _ in 0..<100 where store.isBackgroundSaveInFlight {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        assert(store.hasUnsavedChanges, "Failed background save must preserve dirty state")
+
+        // Immediate retry is suppressed by short failure backoff.
+        stateLock.withLock { shouldSucceed = true }
+        store.saveToDiskInBackground(minimumInterval: .seconds(60))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        assert(store.hasUnsavedChanges)
+
+        // After the 5-second failure backoff (and well before 60s resign throttle), retry succeeds.
+        now = now.advanced(by: .seconds(6))
+        store.saveToDiskInBackground(minimumInterval: .seconds(60))
+        for _ in 0..<100 where store.isBackgroundSaveInFlight || store.hasUnsavedChanges {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        assert(!store.hasUnsavedChanges, "Failed write must not consume the 60s resign throttle")
+        let totalAttempts = stateLock.withLock { attempts }
+        assert(totalAttempts == 2)
     }
 
     private static func testDisplayDownsampling() {

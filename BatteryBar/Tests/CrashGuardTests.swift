@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 enum CrashGuardTests {
     static func runAll() {
@@ -13,6 +14,9 @@ enum CrashGuardTests {
         testCleanExitMarkersAreIsolated()
         testFailedStateWriteSuppressesRecovery()
         testConcurrentRecoveryIsSuppressed()
+        testPipeWatcherWakesImmediatelyOnClose()
+        testPipeWatcherCleanExitDoesNotLaunchHelper()
+        testBrokenPipeCleanExitReturnsFalseWithoutSigpipe()
     }
 
     private static func testAllowsUpToThreeRestartsWithinWindow() {
@@ -177,5 +181,87 @@ enum CrashGuardTests {
             }, relaunch: { _ in }
         )
         assert(result == .relaunched)
+    }
+
+    private static func waitForExit(_ process: Process, timeout: TimeInterval) -> Bool {
+        let semaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in semaphore.signal() }
+        if !process.isRunning { return true }
+        return semaphore.wait(timeout: .now() + timeout) == .success
+    }
+
+    private static func testPipeWatcherWakesImmediatelyOnClose() {
+        let supportDir = makeTempSupportDir()
+        defer { try? FileManager.default.removeItem(at: supportDir) }
+        let marker = supportDir.appendingPathComponent("woke")
+
+        guard let started = CrashGuard.startPipeWatcher(
+            executablePath: "/usr/bin/touch",
+            arguments: [marker.path]
+        ) else {
+            assertionFailure("Expected pipe watcher to start")
+            return
+        }
+        defer {
+            try? started.writeHandle.close()
+            if started.process.isRunning { started.process.terminate() }
+        }
+
+        let fdFlags = fcntl(started.writeHandle.fileDescriptor, F_GETFD)
+        assert(fdFlags >= 0 && (fdFlags & FD_CLOEXEC) != 0, "Write end must set FD_CLOEXEC so child processes do not inherit it")
+        let statusFlags = fcntl(started.writeHandle.fileDescriptor, F_GETFL)
+        assert(statusFlags >= 0 && (statusFlags & O_NONBLOCK) != 0, "Write end must be non-blocking for safe termination")
+
+        Thread.sleep(forTimeInterval: 0.1)
+        assert(started.process.isRunning, "Watcher must stay idle while the write end is open")
+        assert(!FileManager.default.fileExists(atPath: marker.path), "Watcher must not trigger before pipe EOF")
+
+        try? started.writeHandle.close()
+        assert(waitForExit(started.process, timeout: 2), "Pipe EOF should wake the watcher immediately without polling")
+        assert(FileManager.default.fileExists(atPath: marker.path), "Watcher should exec the helper on EOF")
+    }
+
+    private static func testPipeWatcherCleanExitDoesNotLaunchHelper() {
+        let supportDir = makeTempSupportDir()
+        defer { try? FileManager.default.removeItem(at: supportDir) }
+        let marker = supportDir.appendingPathComponent("should-not-run")
+
+        guard let started = CrashGuard.startPipeWatcher(
+            executablePath: "/usr/bin/touch",
+            arguments: [marker.path]
+        ) else {
+            assertionFailure("Expected pipe watcher to start")
+            return
+        }
+        defer {
+            if started.process.isRunning { started.process.terminate() }
+        }
+
+        Thread.sleep(forTimeInterval: 0.05)
+        assert(CrashGuard.signalCleanExit(writeHandle: started.writeHandle), "Clean-exit token should write without blocking")
+        assert(waitForExit(started.process, timeout: 2), "Clean-exit token should terminate the watcher promptly")
+        assert(started.process.terminationStatus == 0)
+        assert(!FileManager.default.fileExists(atPath: marker.path), "Clean shutdown must never launch the recovery helper")
+    }
+
+    private static func testBrokenPipeCleanExitReturnsFalseWithoutSigpipe() {
+        let supportDir = makeTempSupportDir()
+        defer { try? FileManager.default.removeItem(at: supportDir) }
+        let marker = supportDir.appendingPathComponent("should-not-run")
+
+        guard let started = CrashGuard.startPipeWatcher(
+            executablePath: "/usr/bin/touch",
+            arguments: [marker.path]
+        ) else {
+            assertionFailure("Expected pipe watcher to start")
+            return
+        }
+        defer { try? started.writeHandle.close() }
+
+        started.process.terminate()
+        assert(waitForExit(started.process, timeout: 2))
+
+        // Writing to a broken pipe must return false (EPIPE) rather than terminating via SIGPIPE.
+        assert(!CrashGuard.signalCleanExit(writeHandle: started.writeHandle))
     }
 }

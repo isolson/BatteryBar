@@ -3,6 +3,7 @@ import IOKit
 import Combine
 import AppKit
 
+@MainActor
 class BatteryService: ObservableObject {
     struct RegistryProperties {
         let battery: [String: Any]
@@ -10,10 +11,10 @@ class BatteryService: ObservableObject {
     }
 
     @Published var latestReading: BatteryReading?
-    private var timer: Timer?
+    private nonisolated(unsafe) var timer: DispatchSourceTimer?
     private var pollInterval: TimeInterval = 5.0
-    private var sleepObserver: Any?
-    private var wakeObserver: Any?
+    private nonisolated(unsafe) var sleepObserver: Any?
+    private nonisolated(unsafe) var wakeObserver: Any?
     private var isPolling = false
     private let readProperties: () -> RegistryProperties?
 
@@ -23,31 +24,36 @@ class BatteryService: ObservableObject {
 
     func startPolling(interval: TimeInterval = 5.0) {
         guard !isPolling else { return }
+        let validatedInterval = (interval.isFinite && interval > 0) ? interval : 5.0
         isPolling = true
-        pollInterval = interval
+        pollInterval = validatedInterval
         readBattery()
-        scheduleTimer(interval: interval)
+        scheduleTimer(interval: validatedInterval)
 
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification,
             object: nil, queue: .main
         ) { [weak self] _ in
-            self?.timer?.invalidate()
-            self?.timer = nil
+            MainActor.assumeIsolated {
+                self?.timer?.cancel()
+                self?.timer = nil
+            }
         }
 
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil, queue: .main
         ) { [weak self] _ in
-            guard let self = self else { return }
-            self.readBattery()
-            self.scheduleTimer(interval: self.pollInterval)
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                self.readBattery()
+                self.scheduleTimer(interval: self.pollInterval)
+            }
         }
     }
 
     func stopPolling() {
-        timer?.invalidate()
+        timer?.cancel()
         timer = nil
         isPolling = false
 
@@ -62,10 +68,22 @@ class BatteryService: ObservableObject {
     }
 
     private func scheduleTimer(interval: TimeInterval) {
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            self?.readBattery()
+        timer?.cancel()
+        let validatedInterval = (interval.isFinite && interval > 0) ? interval : 5.0
+        let source = DispatchSource.makeTimerSource(queue: .main)
+        let leewayMs = Int(min(validatedInterval * 0.2, 1.0) * 1000)
+        source.schedule(
+            deadline: .now() + validatedInterval,
+            repeating: validatedInterval,
+            leeway: .milliseconds(max(leewayMs, 1))
+        )
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.readBattery()
+            }
         }
+        source.resume()
+        timer = source
     }
 
     // Polling and publication run on the main run loop.
@@ -73,29 +91,32 @@ class BatteryService: ObservableObject {
         latestReading = readProperties().flatMap { Self.reading(from: $0.battery, packs: $0.packs) }
     }
 
-    static func readRegistryProperties() -> RegistryProperties? {
+    nonisolated static func readRegistryProperties() -> RegistryProperties? {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
         guard service != IO_OBJECT_NULL else { return nil }
         defer { IOObjectRelease(service) }
         guard let battery = properties(of: service) else { return nil }
 
-        // macOS 27 can expose temperature only on a child battery pack.
+        // Only enumerate child battery packs when the aggregate battery lacks temperature
+        // (macOS 27 fallback), avoiding unnecessary IORegistry copies on every poll.
         var packs: [[String: Any]] = []
-        var iterator: io_iterator_t = 0
-        if IORegistryEntryGetChildIterator(service, kIOServicePlane, &iterator) == KERN_SUCCESS {
-            defer { IOObjectRelease(iterator) }
-            while case let child = IOIteratorNext(iterator), child != IO_OBJECT_NULL {
-                defer { IOObjectRelease(child) }
-                if IOObjectConformsTo(child, "AppleSmartBatteryPack") != 0,
-                   let pack = properties(of: child) {
-                    packs.append(pack)
+        if measurement("Temperature", in: battery) == nil {
+            var iterator: io_iterator_t = 0
+            if IORegistryEntryGetChildIterator(service, kIOServicePlane, &iterator) == KERN_SUCCESS {
+                defer { IOObjectRelease(iterator) }
+                while case let child = IOIteratorNext(iterator), child != IO_OBJECT_NULL {
+                    defer { IOObjectRelease(child) }
+                    if IOObjectConformsTo(child, "AppleSmartBatteryPack") != 0,
+                       let pack = properties(of: child) {
+                        packs.append(pack)
+                    }
                 }
             }
         }
         return RegistryProperties(battery: battery, packs: packs)
     }
 
-    private static func properties(of entry: io_registry_entry_t) -> [String: Any]? {
+    private nonisolated static func properties(of entry: io_registry_entry_t) -> [String: Any]? {
         var propsUnmanaged: Unmanaged<CFMutableDictionary>?
         let result = IORegistryEntryCreateCFProperties(entry, &propsUnmanaged, kCFAllocatorDefault, 0)
         let properties = propsUnmanaged?.takeRetainedValue()
@@ -103,17 +124,17 @@ class BatteryService: ObservableObject {
         return properties as? [String: Any]
     }
 
-    static func reading(from props: [String: Any], packs: [[String: Any]] = []) -> BatteryReading? {
+    private nonisolated static func measurement(_ key: String, in source: [String: Any]) -> Int? {
+        if let value = source[key] as? Int, value > 0 { return value }
+        let batteryData = source["BatteryData"] as? [String: Any]
+        if let value = batteryData?[key] as? Int, value > 0 { return value }
+        return nil
+    }
+
+    nonisolated static func reading(from props: [String: Any], packs: [[String: Any]] = []) -> BatteryReading? {
         guard props["BatteryInstalled"] as? Bool != false,
               let currentCapacity = props["CurrentCapacity"] as? Int,
               (0...100).contains(currentCapacity) else { return nil }
-
-        func measurement(_ key: String, in source: [String: Any]) -> Int? {
-            if let value = source[key] as? Int, value > 0 { return value }
-            let batteryData = source["BatteryData"] as? [String: Any]
-            if let value = batteryData?[key] as? Int, value > 0 { return value }
-            return nil
-        }
 
         // Use the aggregate reading when supplied; otherwise use the hottest pack.
         let temperature = measurement("Temperature", in: props)
@@ -172,6 +193,12 @@ class BatteryService: ObservableObject {
     }
 
     deinit {
-        stopPolling()
+        timer?.cancel()
+        if let obs = sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        if let obs = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
     }
 }

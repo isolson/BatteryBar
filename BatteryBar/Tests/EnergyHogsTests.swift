@@ -8,6 +8,8 @@ enum EnergyHogsTests {
         await testSuccessfulQuery()
         await testTimeoutAndCancellation()
         await testRefreshDoesNotOverlap()
+        await testPopoverAndDetailsLifecycleGating()
+        await testRapidCloseReopenAwaitsCancellationWithoutSpinning()
         print("Energy query timeout, cancellation, parsing, and refresh tests passed.")
     }
 
@@ -90,11 +92,21 @@ enum EnergyHogsTests {
         assert(preCancelledOutput == nil)
     }
 
+    private static func waitUntil(timeout: Duration = .seconds(2), _ condition: () async -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while ContinuousClock.now < deadline {
+            if await condition() { return true }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return await condition()
+    }
+
     private static func testRefreshDoesNotOverlap() async {
         let fixture = PendingQuery()
         let monitor = EnergyHogMonitor(query: { await fixture.run() })
         let first = Task { await monitor.refresh() }
-        while await fixture.count == 0 { await Task.yield() }
+        let started = await waitUntil { await fixture.count == 1 }
+        assert(started)
         await monitor.refresh()
         let countDuringRefresh = await fixture.count
         assert(countDuringRefresh == 1, "Opening the panel again must not overlap a pending query")
@@ -103,6 +115,61 @@ enum EnergyHogsTests {
         await monitor.refresh()
         let countAfterRefresh = await fixture.count
         assert(countAfterRefresh == 1, "A fresh result should be reused")
+    }
+
+    private static func testPopoverAndDetailsLifecycleGating() async {
+        let fixture = PendingQuery()
+        var now = ContinuousClock.now
+        let monitor = EnergyHogMonitor(
+            query: { await fixture.run() },
+            clock: { now },
+            refreshInterval: .seconds(10)
+        )
+        assert(!monitor.isPolling, "Monitor must not poll while popover is closed")
+
+        monitor.setPanelVisible(true)
+        assert(monitor.isPolling, "Opening popover with expanded details should start polling")
+        let firstStarted = await waitUntil { await fixture.count == 1 }
+        assert(firstStarted)
+        await fixture.finish()
+
+        monitor.setDetailsExpanded(false)
+        assert(!monitor.isPolling, "Collapsing details must stop polling immediately")
+
+        // ContinuousClock advances across sleep, expiring pre-sleep cached results.
+        now = now.advanced(by: .seconds(11))
+        monitor.setDetailsExpanded(true)
+        assert(monitor.isPolling, "Re-expanding details while popover is open should resume polling")
+        let secondStarted = await waitUntil { await fixture.count == 2 }
+        assert(secondStarted)
+        await fixture.finish()
+
+        monitor.setPanelVisible(false)
+        assert(!monitor.isPolling, "Closing popover must stop polling immediately")
+    }
+
+    private static func testRapidCloseReopenAwaitsCancellationWithoutSpinning() async {
+        let fixture = PendingQuery()
+        let monitor = EnergyHogMonitor(
+            query: { await fixture.run() },
+            refreshInterval: .seconds(10)
+        )
+        monitor.setPanelVisible(true)
+        let firstStarted = await waitUntil { await fixture.count == 1 }
+        assert(firstStarted)
+
+        // Rapid close + reopen while query #1 is still winding down.
+        monitor.setPanelVisible(false)
+        monitor.setPanelVisible(true)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let countWhileCancelling = await fixture.count
+        assert(countWhileCancelling == 1, "Reopening must await the cancelling query instead of overlapping")
+
+        await fixture.finish()
+        let secondStarted = await waitUntil { await fixture.count == 2 }
+        assert(secondStarted, "Reopened monitor should query once prior cancellation completes")
+        await fixture.finish()
+        monitor.setPanelVisible(false)
     }
 }
 

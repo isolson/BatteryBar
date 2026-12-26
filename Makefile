@@ -1,8 +1,9 @@
 SDK := $(shell xcrun --show-sdk-path)
 TARGET := arm64-apple-macosx13.0
 SOURCES := $(wildcard BatteryBar/Model/*.swift BatteryBar/View/*.swift BatteryBar/App/*.swift BatteryBar/Utility/*.swift)
-TEST_SOURCES := $(wildcard BatteryBar/Model/*.swift BatteryBar/Utility/*.swift BatteryBar/Tests/*.swift)
-FRAMEWORKS := -framework SwiftUI -framework Charts -framework IOKit -framework Combine -framework AppKit
+TEST_SOURCES := $(wildcard BatteryBar/Model/*.swift BatteryBar/View/*.swift BatteryBar/Utility/*.swift BatteryBar/Tests/*.swift)
+FRAMEWORKS := -framework SwiftUI -framework IOKit -framework Combine -framework AppKit
+SWIFT_FLAGS := -parse-as-library -strict-concurrency=complete
 BINARY := .build/BatteryBar
 APP_BUNDLE := BatteryBar.app
 PLIST := BatteryBar/Resources/Info.plist
@@ -28,7 +29,7 @@ $(ICON): artwork/AppIcon.png scripts/build-icon.sh
 
 $(BINARY): $(SOURCES) Makefile
 	@mkdir -p .build
-	xcrun swiftc -parse-as-library $(FRAMEWORKS) \
+	xcrun swiftc $(SWIFT_FLAGS) $(FRAMEWORKS) \
 		-target $(TARGET) -sdk $(SDK) -O $(SOURCES) -o $(BINARY)
 
 run: build
@@ -36,7 +37,7 @@ run: build
 
 test:
 	@mkdir -p .build
-	xcrun swiftc -parse-as-library $(FRAMEWORKS) \
+	xcrun swiftc $(SWIFT_FLAGS) $(FRAMEWORKS) \
 		-target $(TARGET) -sdk $(SDK) $(TEST_SOURCES) -o .build/batterybar-tests
 	@.build/batterybar-tests
 

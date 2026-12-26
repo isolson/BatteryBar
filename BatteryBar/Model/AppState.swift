@@ -1,8 +1,9 @@
 import Foundation
 import Combine
 
+@MainActor
 class AppState: ObservableObject {
-    @Published var latestReading: BatteryReading?
+    private(set) var latestReading: BatteryReading?
     let historyStore: HistoryStore
 
     /// 3-point rolling average for menu bar display
@@ -12,11 +13,12 @@ class AppState: ObservableObject {
     private let batteryService: BatteryService
     private var cancellables = Set<AnyCancellable>()
 
-    init(batteryService: BatteryService = BatteryService(), historyStore: HistoryStore = HistoryStore()) {
-        self.batteryService = batteryService
-        self.historyStore = historyStore
-        batteryService.$latestReading
-            .receive(on: DispatchQueue.main)
+    init(batteryService: BatteryService? = nil, historyStore: HistoryStore? = nil) {
+        let service = batteryService ?? BatteryService()
+        let store = historyStore ?? HistoryStore()
+        self.batteryService = service
+        self.historyStore = store
+        service.$latestReading
             .sink { [weak self] reading in
                 guard let self = self else { return }
                 self.latestReading = reading
@@ -96,6 +98,7 @@ class AppState: ObservableObject {
 
     func prepareForTermination() {
         batteryService.stopPolling()
+        historyStore.stop()
         historyStore.saveToDisk()
     }
 }

@@ -21,6 +21,7 @@ enum BatteryServiceTests {
         try await testExtremeSmoothing()
         try await testSmoothingTransitions()
         try await testSleepWakeAndStop()
+        testMenuBarDisplayCachingAndAccessibility()
         print("Battery data, history, and polling tests passed.")
     }
 
@@ -390,6 +391,31 @@ enum BatteryServiceTests {
         center.post(name: NSWorkspace.didWakeNotification, object: nil)
         try await Task.sleep(nanoseconds: 150_000_000)
         assert(polls == beforeStop, "Stopping must remove timers and wake observers")
+    }
+
+    private static func testMenuBarDisplayCachingAndAccessibility() {
+        var firstProps = properties
+        firstProps["Amperage"] = 1000 // 30W in - 12.0W battery = 18.0W system
+        var secondProps = properties
+        secondProps["Amperage"] = 980 // 30W in - 11.76W battery = 18.24W system -> rounds to 18W
+        let firstModel = MenuBarDisplayModel(BatteryService.reading(from: firstProps)!)
+        let secondModel = MenuBarDisplayModel(BatteryService.reading(from: secondProps)!)
+        assert(firstModel == secondModel, "Identical formatted menu bar readings should coalesce redraws")
+        assert(firstModel.accessibilityDescription == "Charger 30 watts, Battery 77 percent, Using 18 watts")
+
+        let image = MenuBarRenderer.renderLabel(firstModel)
+        assert(image.isTemplate)
+        assert(image.accessibilityDescription == firstModel.accessibilityDescription)
+        assert(image.size.width > 0 && image.size.height == 18)
+
+        var batteryProps = properties
+        batteryProps["ExternalConnected"] = false
+        batteryProps["IsCharging"] = false
+        batteryProps["Amperage"] = -1000
+        let batteryModel = MenuBarDisplayModel(BatteryService.reading(from: batteryProps)!)
+        assert(batteryModel != firstModel)
+        assert(batteryModel.deliveringText == nil)
+        assert(batteryModel.accessibilityDescription == "Battery 77 percent, Using 12 watts")
     }
 
     private static func drainPublications() async {
